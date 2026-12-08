@@ -8,6 +8,7 @@ import { rateLimited, clientKey } from "../lib/ratelimit.js";
 import { renderKey, loadTemplates } from "../lib/templates.js";
 import { forceJoinApi, joinBlocked } from "../lib/forcejoin.js";
 import { ensureOpsSchema, logError, cronBeat } from "../lib/usage.js";
+import { featureOn, anyFeatureOn, featureForPath, publicFlags } from "../lib/features.js";
 
 // Lazy loading: a module is only loaded (parsed) when its route is really called -> far less CPU on every cold start.
 const lazy = (load, name) => async (...a) => (await load())[name](...a);
@@ -691,14 +692,17 @@ async function priceAlertsRun() {
 
 async function cronAlerts(req, res) {
   if (!cronAuthorized(req)) return send(res, 401, { ok: false, error: "UNAUTHORIZED" });
-  const [[status, body], maintenance] = await Promise.all([priceAlertsRun(), runMaintenance()]);
+  const alertsOn = await featureOn("alerts");
+  const [[status, body], maintenance] = await Promise.all([
+    alertsOn ? priceAlertsRun() : Promise.resolve([200, { ok: true, skipped: "FEATURE_DISABLED", feature: "alerts" }]),
+    runMaintenance()
+  ]);
   return send(res, status, { ...body, maintenance });
 }
 
 
 
-// Spot + Futures master switch: OFF unless env TRADING_ENABLED=1 (saves Vercel CPU)
-const TRADING_ENABLED = String(process.env.TRADING_ENABLED || "0") === "1";
+// Spot / Futures (and every other feature) are switched from Admin Panel -> Feature Switches (lib/features.js).
 // ---- short-TTL cache for PUBLIC market data (cuts Vercel Active CPU: pollers every 3-4s no longer hit DB each time) ----
 const PUB_TTL = {
   "/api/trading/orderbook": 3000, "/api/trading/recent": 3000, "/api/trading/ticker": 5000,
@@ -754,6 +758,19 @@ export default async function handler(req, res) {
       } catch { /* diagnostics are best-effort when database/schema is unavailable */ }
       return send(res, 200, { ok: database.ok, database, providers: ops.providers, cron: ops.cron, errors24h: ops.errors24h, now: new Date().toISOString() });
     }
+    // Feature switches: the app asks which features are ON so it can hide the rest (public, booleans only).
+    if (path === "/api/features") {
+      if (req.method !== "GET") return methodNotAllowed(res, ["GET"]);
+      return send(res, 200, { ok: true, features: await publicFlags() });
+    }
+    // Any route that belongs to a switched-OFF feature is refused; schedulers get a harmless 200 so the GitHub cron never fails.
+    {
+      const fk = featureForPath(path);
+      if (fk && !(await featureOn(fk))) {
+        if (path.startsWith("/api/cron/")) return send(res, 200, { ok: true, skipped: "FEATURE_DISABLED", feature: fk });
+        return send(res, 403, { ok: false, error: "FEATURE_DISABLED", feature: fk });
+      }
+    }
     if (path === "/api/forcejoin/status") return await forceJoinApi(req, res);
     if (await joinBlocked(req, res, path)) return;   // compulsory channel + group join (JOIN_REQUIRED)
 
@@ -785,10 +802,6 @@ export default async function handler(req, res) {
     if (path === "/api/market/whales") return await whaleFeed(req, res);
     if (path === "/api/market/coin") return await coinProxy(req, res);
     if (path === "/api/market/new-coins") return await newCoinsFeed(req, res);
-    if (!TRADING_ENABLED && (path.startsWith("/api/trading/") || path.startsWith("/api/futures/") || path === "/api/cron/futures")) {
-      if (path === "/api/cron/futures") return send(res, 200, { ok: true, skipped: "trading disabled" });
-      return send(res, 403, { ok: false, error: path.startsWith("/api/futures/") ? "FUTURES_DISABLED" : "TRADING_DISABLED" });
-    }
     if (path.startsWith("/api/trading/")) return await cachedPublic(req, res, path, async () => (await import("../lib/trading.js")).tradingApi(req, res, path));
     if (path.startsWith("/api/futures/")) return await cachedPublic(req, res, path, async () => (await import("../lib/futures.js")).futuresApi(req, res, path));
     if (path === "/api/cron/futures") {
@@ -808,7 +821,9 @@ export default async function handler(req, res) {
     }
     if (path === "/api/cron/chat-watches") {
       if (!cronAuthorized(req)) return send(res,401,{ok:false,error:"UNAUTHORIZED"});
-      return send(res,200,{ok:true,...await scanChatWatches(),contracts:await scanCommunityContracts()});
+      // private /watch* commands need "bot_track"; watches inside groups / channels and contract BUY/SELL need "community_monitor"
+      if (!(await anyFeatureOn(["bot_track", "community_monitor"]))) return send(res,200,{ok:true,skipped:"FEATURE_DISABLED"});
+      return send(res,200,{ok:true,...await scanChatWatches(),contracts:(await featureOn("community_monitor")) ? await scanCommunityContracts() : { skipped: "FEATURE_DISABLED" }});
     }
 
     if (path === "/api/auth/code") return await codeLogin(req, res);
